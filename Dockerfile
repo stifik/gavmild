@@ -14,4 +14,4 @@ CMD ["uv", "run", "flask", "--app", "app:create_app", "run", "--debug", "--host=
 FROM base AS production
 ENV FLASK_ENV=production
 COPY ./app ./app
-CMD ["uv", "run", "gunicorn", "-w", "1", "-b", "0.0.0.0:5005", "app:create_app()"]
+CMD ["uv", "run", "gunicorn", "-w", "1", "--no-control-socket", "-b", "0.0.0.0:5005", "app:create_app()"]
