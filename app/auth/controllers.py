@@ -1,15 +1,33 @@
 from datetime import datetime, time
+from io import BytesIO
 import secrets
 import random
 
 from flask_login import current_user
-from flask import render_template, url_for, request
+from flask import current_app, render_template, url_for, request
+from PIL import Image, ImageOps
 from sqlalchemy import exists
+from sqlalchemy.exc import IntegrityError
 
 from app import bcrypt, db
-from app.forms import RegisterForm, ChangePasswordForm
-from app.auth.models import User, PasswordResetToken, UserLogin
+from app.forms import (
+    RegisterForm,
+    ChangePasswordForm,
+    ProfileForm,
+    ProfilePasswordForm,
+)
+from app.auth.models import (
+    ProfilePicture,
+    User,
+    PasswordResetToken,
+    UserLogin,
+    UserPreferences,
+)
 from app.wishlist.controllers import get_users_ordered_by_settings
+
+PROFILE_PICTURE_SIZE: int = 320
+# Pillow reads the size before it decodes, so huge images are rejected cheaply
+MAX_PROFILE_PICTURE_PIXELS: int = 50_000_000
 
 
 def handle_valid_token(token_entry: PasswordResetToken, name: str):
@@ -78,6 +96,7 @@ def register_user(form: RegisterForm) -> User:
         date_of_birth=datetime.combine(form.date_of_birth.data, time.min),
         username=username,
     )
+    user.preferences = UserPreferences(show_claims=True)
 
     db.session.add(user)
     return user
@@ -117,6 +136,80 @@ def authenticate_user(email, password):
 
 def get_users_ordered_by(order_by: str) -> list[dict]:
     return [
-        {"first_name": u.first_name, "path": url_for("wishlist.user", user_id=u.id)}
+        {
+            "first_name": u.first_name,
+            "path": url_for("wishlist.user", user_id=u.id),
+            "profile_picture_url": u.profile_picture_url,
+        }
         for u in get_users_ordered_by_settings()
     ]
+
+
+def update_profile(user: User, form: ProfileForm) -> None:
+    """Save the profile form. Raises ValueError if another user has the e-mail."""
+    email: str = (form.email.data or "").casefold()
+    email_owner: User | None = get_user_by_email(email=email)
+    if email_owner is not None and email_owner.id != user.id:
+        raise ValueError("E-postadressen er allerede i bruk.")
+
+    user.first_name = (form.first_name.data or "").title()
+    user.last_name = (form.last_name.data or "").title()
+    user.email = email
+    user.date_of_birth = datetime.combine(form.date_of_birth.data, time.min)
+    try:
+        db.session.commit()
+    except IntegrityError as error:
+        # Another request took the e-mail after the check above
+        db.session.rollback()
+        raise ValueError("E-postadressen er allerede i bruk.") from error
+
+
+def process_profile_picture(data: bytes) -> bytes:
+    """Return the image as a small square WebP without metadata.
+
+    Raises ValueError if the data is not an image we can use.
+    """
+    try:
+        with Image.open(BytesIO(data), formats=["JPEG", "PNG", "WEBP"]) as source:
+            if source.width * source.height > MAX_PROFILE_PICTURE_PIXELS:
+                raise ValueError("Bildet er for stort. Velg et mindre bilde.")
+            image: Image.Image = ImageOps.exif_transpose(source).convert("RGBA")
+    except (OSError, SyntaxError, Image.DecompressionBombError) as error:
+        current_app.logger.exception("Could not read uploaded profile picture")
+        raise ValueError(
+            "Vi kunne ikke lese bildet. Prøv et bilde i JPG- eller PNG-format."
+        ) from error
+
+    square: Image.Image = ImageOps.fit(
+        image, size=(PROFILE_PICTURE_SIZE, PROFILE_PICTURE_SIZE)
+    )
+    background: Image.Image = Image.new(mode="RGBA", size=square.size, color="white")
+    output: BytesIO = BytesIO()
+    Image.alpha_composite(background, square).convert("RGB").save(
+        output, format="WEBP", quality=85
+    )
+    return output.getvalue()
+
+
+def update_profile_picture(user: User, data: bytes) -> None:
+    """Save a new profile picture. Raises ValueError if the image is unusable."""
+    image: bytes = process_profile_picture(data=data)
+    if user.profile_picture is None:
+        user.profile_picture = ProfilePicture()
+    user.profile_picture.set_image(image=image)
+    db.session.commit()
+
+
+def remove_profile_picture(user: User) -> None:
+    user.profile_picture = None
+    db.session.commit()
+
+
+def update_password(user: User, form: ProfilePasswordForm) -> None:
+    """Change the password. Raises ValueError if the current password is wrong."""
+    if not bcrypt.check_password_hash(user.password, form.current_password.data):
+        raise ValueError("Nåværende passord er feil.")
+
+    user.password = hash_password_to_string(password=form.new_password.data or "")
+    user.force_pw_change = False
+    db.session.commit()

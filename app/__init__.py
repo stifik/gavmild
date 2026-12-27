@@ -101,6 +101,16 @@ def create_app(config_class: type | None = None):
                 )
                 conn.commit()
 
+        if "img_generation_attempted_at" not in existing_wish_columns:
+            with db.engine.connect() as conn:
+                conn.execute(
+                    text(
+                        "ALTER TABLE wish ADD COLUMN "
+                        "img_generation_attempted_at DATETIME NULL"
+                    )
+                )
+                conn.commit()
+
         existing_claim_columns = [
             col["name"] for col in inspector.get_columns("claimed_wish")
         ]
@@ -123,18 +133,28 @@ def create_app(config_class: type | None = None):
             db.session.commit()
 
         # Create one Inbox WishList per user and backfill un-assigned wishes into it
-        from app.auth.models import User as _User2
+        from app.auth.models import User as _User2, UserPreferences as _UserPreferences
         from app.wishlist.models import Wish as _Wish, WishList as _WishList
         from app.wishlist.controllers import calculate_expires_at
         from datetime import datetime, timezone as _tz
 
         all_users = db.session.execute(db.select(_User2)).scalars().all()
         for _u in all_users:
-            has_list = db.session.execute(
-                db.select(_WishList).where(_WishList.user_id == _u.id).limit(1)
+            # Registration did not always create preferences, and without them
+            # the user cannot claim wishes
+            if _u.preferences is None:
+                db.session.add(_UserPreferences.create(user_id=_u.id))
+            active_list = db.session.execute(
+                db.select(_WishList)
+                .where(
+                    _WishList.user_id == _u.id,
+                    _WishList.archived_at.is_(None),
+                )
+                .order_by(_WishList.created_at.desc())
+                .limit(1)
             ).scalar_one_or_none()
             current_year = datetime.now().year
-            if has_list is None:
+            if active_list is None:
                 birthday = _u.date_of_birth.replace(year=current_year, tzinfo=_tz.utc)
                 if birthday <= datetime.now(_tz.utc):
                     title = f"Jul {current_year}"
@@ -150,12 +170,29 @@ def create_app(config_class: type | None = None):
                 )
                 db.session.add(inbox)
                 db.session.flush()  # get inbox.id before committing
-                db.session.execute(
-                    db.update(_Wish)
-                    .where(_Wish.user_id == _u.id, _Wish.list_id.is_(None))
-                    .values(list_id=inbox.id)
-                )
+                active_list = inbox
+            db.session.execute(
+                db.update(_Wish)
+                .where(_Wish.user_id == _u.id, _Wish.list_id.is_(None))
+                .values(list_id=active_list.id)
+            )
         db.session.commit()
+
+        if db.engine.dialect.name == "mysql":
+            list_id_column = next(
+                (
+                    column
+                    for column in inspector.get_columns("wish")
+                    if column["name"] == "list_id"
+                ),
+                None,
+            )
+            if list_id_column is not None and list_id_column["nullable"]:
+                with db.engine.connect() as conn:
+                    conn.execute(
+                        text("ALTER TABLE wish MODIFY COLUMN list_id INT NOT NULL")
+                    )
+                    conn.commit()
 
     from app.telegram.bot import start_bot
 

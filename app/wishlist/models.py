@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, List
 
 from flask_login import current_user
-from sqlalchemy import ForeignKey, Index
+from sqlalchemy import ForeignKey, Index, event
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app import db
@@ -108,13 +108,14 @@ class Wish(db.Model):
     url: Mapped[str | None] = mapped_column(db.String(255))
     img_url: Mapped[str | None] = mapped_column(db.String(255))
     img_broken_since: Mapped[datetime | None] = mapped_column(db.DateTime)
+    img_generation_attempted_at: Mapped[datetime | None] = mapped_column(db.DateTime)
     desired: Mapped[bool] = mapped_column(db.Boolean, default=0)
     price: Mapped[int | None] = mapped_column(db.Integer)
     deleted_at: Mapped[datetime | None] = mapped_column(
         db.DateTime
     )  # set = soft-deleted
-    list_id: Mapped[int | None] = mapped_column(
-        db.Integer, ForeignKey("wish_list.id"), index=True
+    list_id: Mapped[int] = mapped_column(
+        db.Integer, ForeignKey("wish_list.id"), index=True, nullable=False
     )
 
     # Relationships
@@ -209,6 +210,26 @@ class Wish(db.Model):
             "claimed": claimed,
             "desired": self.desired,
         }
+
+
+@event.listens_for(Wish, "before_insert")
+def assign_wish_list(_mapper, connection, wish: Wish) -> None:
+    if wish.list_id is not None:
+        return
+    if not isinstance(wish.user_id, int):
+        return
+    list_id = connection.execute(
+        db.select(WishList.id)
+        .where(
+            WishList.user_id == wish.user_id,
+            WishList.archived_at.is_(None),
+        )
+        .order_by(WishList.created_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if list_id is None:
+        raise ValueError("A wish requires an active wish list")
+    wish.list_id = list_id
 
 
 class WishInGroup(db.Model):
